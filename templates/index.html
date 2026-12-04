@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CampusNav DNSC</title>
+<link rel="stylesheet" href="/static/vendor/leaflet.css" onerror="this.onerror=null;this.href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+  <div id="panel">
+    <h1>CampusNav DNSC</h1>
+    <div class="sub">Find the way around campus</div>
+    <div class="seg"><button id="v2d" class="on">2D map</button><button id="v3d">3D map</button></div>
+
+    <label for="search">Search a place</label>
+    <input type="text" id="search" placeholder="Type a name, e.g. clinic">
+
+    <label for="from">From</label>
+    <select id="from"></select>
+
+    <label for="to">To</label>
+    <select id="to"></select>
+
+    <div class="check"><input type="checkbox" id="acc"><label for="acc" style="margin:0">Accessible route only</label></div>
+    <div class="check"><input type="checkbox" id="avoid"><label for="avoid" style="margin:0">Avoid crowded paths</label></div>
+
+    <label for="source">Crowd data used for avoiding crowds</label>
+    <select id="source">
+      <option value="smart">Smart: sensors + AI (the busier of the two)</option>
+      <option value="sensors">Sensors only</option>
+      <option value="ai">AI prediction only</option>
+    </select>
+
+    <label for="when">Time (sensors are simulated)</label>
+    <select id="when"></select>
+
+    <button id="go">Find route</button>
+
+    <label for="tour">Visitor Mode (preset tours)</label>
+    <select id="tour"></select>
+    <button id="tourgo" class="tour">Show tour</button>
+
+    <div id="result" role="status" aria-live="polite"></div>
+    <div id="simbox" style="display:none;margin-top:8px"></div>
+    <div id="sensorstatus" style="font-size:12px;margin-top:12px;color:#555"></div>
+    <div id="closures" aria-live="polite"></div>
+    <div id="busy" aria-live="polite"></div>
+    <div class="legend"><b>Crowd:</b><span class="low"></span>Low<span class="medium"></span>Medium<span class="high"></span>High</div>
+    <div class="hint3" id="hint3">3D: drag to rotate, right-drag to pan, scroll to zoom, click a building to pick it. Heights are estimates.</div>
+    <a class="admin" href="/admin" target="_blank">Admin heat map &rarr;</a>
+  </div>
+  <div id="map"></div>
+  <div id="map3d">
+    <canvas id="c3"></canvas><div id="lab3"></div><div id="tip3"></div>
+    <div class="leaflet-top leaflet-right">
+      <div class="leaflet-control-layers leaflet-control" id="lyr3">
+        <a class="leaflet-control-layers-toggle" href="#" title="Layers" role="button"></a>
+        <section class="leaflet-control-layers-list">
+          <div class="leaflet-control-layers-overlays">
+            <label><span><input type="checkbox" class="leaflet-control-layers-selector" id="b3names" checked><span> Building names</span></span></label>
+            <label><span><input type="checkbox" class="leaflet-control-layers-selector" id="b3trees" checked><span> Trees</span></span></label>
+            <label><span><input type="checkbox" class="leaflet-control-layers-selector" id="b3rot"><span> Auto-rotate</span></span></label>
+          </div>
+        </section>
+      </div>
+      <div class="leaflet-control leaflet-bar"><a href="#" id="b3top" title="Top view" role="button" style="font-size:12px;font-family:system-ui,Arial,sans-serif">Top</a></div>
+    </div>
+  </div>
+</div>
+
+<!-- Local copies first (run get_vendor.py once); the internet copy is only a fallback -->
+<script src="/static/vendor/leaflet.js"></script>
+<script>window.L || document.write('<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/script>');</script>
+<script src="/static/vendor/three.min.js"></script>
+<script>window.THREE || document.write('<script src="https://unpkg.com/three@0.128.0/build/three.min.js"><\/script>');</script>
+<script src="/static/vendor/OrbitControls.js"></script>
+<script>(window.THREE && THREE.OrbitControls) || document.write('<script src="https://unpkg.com/three@0.128.0/examples/js/controls/OrbitControls.js"><\/script>');</script>
+<script src="/static/campusmap.js"></script>
+<script src="/static/map3d.js"></script>
+<script>
+const { map, layerCtl } = createCampusMap();   // from /static/campusmap.js
+
+let allPlaces = [], tourLayers = [], routeLayer = null, normalLayer = null, markers = [], buildingLayer = null, crowdById = {};
+const COLORS = { low: '#2a9d3f', medium: '#e8a200', high: '#d63031' };
+const whenSel = document.getElementById('when');
+// ---- Real-time clock helpers (day 0 = Monday) ----
+const DAY_NAMES = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
+function nowDH() { const n = new Date(); return { day: (n.getDay() + 6) % 7, hour: n.getHours() }; }
+function fmtHour(h) { return (h % 12 === 0 ? 12 : h % 12) + ':00 ' + (h >= 12 ? 'PM' : 'AM'); }
+function nowLabel() {
+  const n = new Date();
+  return 'Right now (' + DAY_NAMES[(n.getDay() + 6) % 7] + ' ' + n.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + ')';
+}
+function buildWhen(sel) {
+  const today = nowDH().day, tomorrow = (today + 1) % 7;
+  const opts = [['now', nowLabel()],
+    [today + ',8', 'Today, ' + DAY_NAMES[today] + ' 8:00 AM'],
+    [today + ',12', 'Today, ' + DAY_NAMES[today] + ' 12:00 noon (lunch)'],
+    [today + ',15', 'Today, ' + DAY_NAMES[today] + ' 3:00 PM'],
+    [tomorrow + ',12', 'Tomorrow, ' + DAY_NAMES[tomorrow] + ' 12:00 noon']];
+  if (today !== 5 && tomorrow !== 5) opts.push(['5,12', 'Saturday 12:00 noon (weekend)']);
+  sel.innerHTML = '';
+  opts.forEach(([v, t]) => { const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); });
+}
+function whenValue(sel) {
+  if (sel.value === 'now') return nowDH();
+  const [d, h] = sel.value.split(',').map(Number);
+  return { day: d, hour: h };
+}
+function refreshNowLabel(sel) { sel.options[0].textContent = nowLabel(); }
+buildWhen(whenSel);
+const fromSel = document.getElementById('from');
+const toSel = document.getElementById('to');
+const result = document.getElementById('result');
+
+let tourInfo = [];
+
+// Search box: shows only places that match what you type (keeps your current choices)
+function fillSelects(text) {
+  const q = text.trim().toLowerCase();
+  for (const sel of [fromSel, toSel]) {
+    const keep = sel.value;
+    const list = allPlaces.filter(p => p.id === keep || p.name.toLowerCase().includes(q));
+    sel.innerHTML = '<option value="">Choose a place</option>' +
+      list.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+    sel.value = keep;
+  }
+  // exactly one match: zoom to it
+  const hits = allPlaces.filter(p => q && p.name.toLowerCase().includes(q));
+  if (hits.length === 1 && buildingLayer) {
+    buildingLayer.eachLayer(l => {
+      if (l.feature.properties.id === hits[0].id) map.fitBounds(l.getBounds(), { maxZoom: 19 });
+    });
+  }
+}
+
+async function init() {
+  const places = await (await fetch('/api/places')).json();
+  allPlaces = places;
+  fillSelects('');
+  const tours = await (await fetch('/api/tours')).json();
+  tourInfo = tours;
+  document.getElementById('tour').innerHTML = '<option value="">Choose a tour</option>' +
+    tours.map(t => `<option value="${t.key}">${t.title}</option>`).join('');
+  // QR code support: ?from=B16 sets the start place ("I'm here")
+  const params = new URLSearchParams(location.search);
+  const qrFrom = params.get('from');
+  const here = places.find(p => p.id === qrFrom);
+  if (here) {
+    fromSel.value = here.id;
+    result.innerHTML = `<div class="here">&#128205; You are at <b>${here.name}</b>.<br>Now choose where to go.</div>`;
+  }
+  const gj = await (await fetch('/api/geojson')).json();
+  const reachable = new Set(places.map(p => p.id));
+  buildingLayer = L.geoJSON(gj, {
+    filter: f => f.properties.kind === 'building',
+    onEachFeature: (f, layer) => {
+      layer.on('click', () => {
+        if (!reachable.has(f.properties.id)) return;
+        if (!fromSel.value) fromSel.value = f.properties.id;
+        else toSel.value = f.properties.id;
+      });
+    }
+  }).addTo(map);
+  addBuildingLabels(map, layerCtl, gj);   // from /static/campusmap.js
+  buildingLayer.reachable = reachable;
+  Map3D.init(gj, reachable, id => { if (!fromSel.value) fromSel.value = id; else toSel.value = id; });
+  await loadCrowd();
+  setInterval(loadCrowd, 10000);   // refresh the sensor numbers every 10 seconds
+}
+
+function whenQuery() {
+  const w = whenValue(whenSel);
+  // now=1 tells the server to use the live sensor readings (only for "Right now")
+  return `?day=${w.day}&hour=${w.hour}` + (whenSel.value === 'now' ? '&now=1' : '');
+}
+const sourceSel = document.getElementById('source');
+
+async function loadCrowd() {
+  const list = await (await fetch('/api/crowd' + whenQuery())).json();
+  const isNow = whenSel.value === 'now';
+  // "Right now" must come from real sensors. A building with no live sensor is shown grey, not with a made-up number.
+  const noSensor = c => isNow && c.source !== 'sensor';
+  crowdById = {};
+  list.forEach(c => { if (!noSensor(c)) crowdById[c.id] = c; });
+  buildingLayer.eachLayer(layer => {
+    const p = layer.feature.properties, c = crowdById[p.id];
+    const ok = buildingLayer.reachable.has(p.id);
+    layer.setStyle({
+      color: '#333', weight: 1,
+      fillColor: c ? COLORS[c.level] : '#999',
+      fillOpacity: ok ? 0.6 : 0.2
+    });
+    layer.bindTooltip(c ? `${p.name}<br>${c.count}/${c.capacity} people (${c.level})`
+                        : (isNow ? `${p.name}<br>No live sensor data` : p.name));
+  });
+  Map3D.setCrowd(crowdById);
+  // Same information as the map colors, in words (for color-blind and screen-reader users)
+  const live = list.filter(c => !noSensor(c));
+  const box = document.getElementById('busy');
+  if (isNow && live.length === 0) {
+    box.innerHTML = '<b style="font-size:12px">Busiest now:</b><div style="font-size:12px;color:#777;margin-top:4px">No live sensor data. Sensors are offline, so nothing is shown.</div>';
+    return;
+  }
+  const top = [...live].sort((a, b) => b.ratio - a.ratio).slice(0, 3);
+  const title = isNow ? 'Busiest now (live sensors):' : 'Busiest at the chosen time (simulated):';
+  box.innerHTML = `<b style="font-size:12px">${title}</b><ul class="stops">` +
+    top.map(c => `<li>${c.name}: ${c.level.toUpperCase()} (${Math.round(c.ratio * 100)}% full)</li>`).join('') + '</ul>';
+}
+
+async function showPrediction() {
+  const { day, hour } = whenValue(whenSel);
+  const p = await (await fetch(`/api/predict?zone=${toSel.value}&day=${day}&hour=${hour}`)).json();
+  if (p.error) return;
+  result.innerHTML += `<hr><div style="margin-top:10px">AI prediction for destination:<br>
+    <span class="badge ${p.level}">${p.level.toUpperCase()}</span> crowd expected (${Math.round(p.ratio * 100)}% full)</div>`;
+}
+
+// Written directions for people who can not rely on the map or on colors (compass direction + distance)
+function bearing(a, b) {                       // a, b = [lon, lat]; degrees clockwise from north
+  const dx = (b[0] - a[0]) * Math.cos(a[1] * Math.PI / 180), dy = b[1] - a[1];
+  return (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+}
+function metersBetween(a, b) {
+  const dx = (b[0] - a[0]) * 111320 * Math.cos(a[1] * Math.PI / 180), dy = (b[1] - a[1]) * 110540;
+  return Math.hypot(dx, dy);
+}
+function compass(deg) {
+  return ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'][Math.round(deg / 45) % 8];
+}
+function describeRoute(coords) {               // coords = [[lon, lat], ...] -> ["Walk north-east for 60 m", ...]
+  const legs = [];
+  for (let i = 0; i + 1 < coords.length; i++) {
+    const d = metersBetween(coords[i], coords[i + 1]);
+    if (d < 1) continue;
+    const b = bearing(coords[i], coords[i + 1]), last = legs[legs.length - 1];
+    let diff = last ? Math.abs(b - last.b) : 999; if (diff > 180) diff = 360 - diff;
+    if (last && diff < 30) { last.m += d; } else if (last && last.m < 8) { last.m += d; last.b = b; }
+    else legs.push({ b, m: d });
+  }
+  return legs.map(l => `Walk ${compass(l.b)} for about ${Math.max(5, Math.round(l.m / 5) * 5)} m`);
+}
+
+// ---- Walk simulation + live GPS: a walker (2D marker and a 3D person) moves from the start to the destination ----
+let simPts = [], simCum = [], simTotal = 0, simPos = 0, simPlaying = false, simSpeed = 10, simMarker = null, simLast = 0, simRaf = null, simMinutes = 0;
+let simCam = 'top', gpsId = null, gpsMarker = null, gpsAcc = null, gpsLast = null, gpsNote = '';
+const simBox = document.getElementById('simbox');
+const $s = id => document.getElementById(id);
+function clearSim() {
+  simPause(true); gpsStop(true);
+  if (simMarker) { map.removeLayer(simMarker); simMarker = null; }
+  Map3D.setCamMode('free'); Map3D.removeWalker();
+  simPts = []; simCum = []; simTotal = 0; simPos = 0; simBox.style.display = 'none'; simBox.innerHTML = '';
+}
+function setupSim(coords, minutes) {                       // coords = [[lon, lat], ...]
+  clearSim();
+  if (!coords || coords.length < 2) return;
+  simPts = coords.map(c => [c[1], c[0]]); simCum = [0];
+  for (let i = 1; i < coords.length; i++) simCum.push(simCum[i - 1] + metersBetween(coords[i - 1], coords[i]));
+  simTotal = simCum[simCum.length - 1]; simMinutes = minutes || 0;
+  if (simTotal < 1) return;
+  Map3D.setWalker(coords);
+  simBox.innerHTML = `<div class="notice" style="background:#f1f5ff;border-color:#c5d5f5;color:#222">
+    <b>&#127939; Walk simulation</b>
+    <div style="display:flex;gap:6px;margin-top:6px">
+      <button id="simplay" style="margin:0">&#9654; Start</button>
+      <button id="simrestart" style="margin:0;background:#555">&#8634; Restart</button>
+    </div>
+    <label for="simspeed" style="font-size:12px">Speed</label>
+    <select id="simspeed"><option value="1">Real walking speed</option><option value="5">5x faster</option><option value="10">10x faster</option><option value="20">20x faster</option></select>
+    <input type="range" id="simbar" min="0" max="1000" value="0" style="width:100%;margin-top:6px" aria-label="Walk progress">
+    <label for="simcam" style="font-size:12px;margin-top:4px;display:block">3D camera</label>
+    <select id="simcam"><option value="top">Top view (follows walker)</option><option value="first">First person</option><option value="free">Free camera</option></select>
+    <div id="simtext" style="font-size:12px;color:#555;margin-top:4px"></div>
+    <button id="gpsbtn" style="background:#0b7a3b">&#128205; Use my location (GPS)</button>
+    <div id="gpstext" style="font-size:12px;color:#555;margin-top:4px"></div></div>`;
+  simBox.style.display = 'block';
+  $s('simspeed').value = String(simSpeed); $s('simcam').value = simCam;
+  $s('simplay').onclick = () => { if (simPlaying) simPause(); else simPlay(); };
+  $s('simrestart').onclick = () => { simPause(true); gpsStop(true); simPos = 0; Map3D.moveWalker(0, true); simDraw(); simPlay(); };
+  $s('simspeed').onchange = e => { simSpeed = Number(e.target.value); };
+  $s('simbar').oninput = e => { simPause(); gpsStop(); simPos = simTotal * e.target.value / 1000; simDraw(); };
+  $s('simcam').onchange = e => { simCam = e.target.value; Map3D.setCamMode(simCam); };
+  $s('gpsbtn').onclick = () => { if (gpsId !== null) gpsStop(); else gpsStart(); };
+  simDraw(true);
+}
+function simAt(d) {                                          // [lat, lng] at d meters along the route
+  let i = 1; while (i < simCum.length - 1 && simCum[i] < d) i++;
+  const a = simPts[i - 1], b = simPts[i], seg = simCum[i] - simCum[i - 1], t = seg ? Math.min(1, Math.max(0, (d - simCum[i - 1]) / seg)) : 0;
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+}
+function simInfo(extra) {
+  const bar = $s('simbar'), txt = $s('simtext'), pl = $s('simplay');
+  if (bar) bar.value = Math.round(simPos / simTotal * 1000);
+  if (txt) { const left = Math.max(0, simTotal - simPos), mins = simMinutes ? Math.ceil(simMinutes * left / simTotal) : 0;
+    txt.textContent = (simPos >= simTotal - 1 ? 'You have arrived.' : Math.round(simPos) + ' m walked, ' + Math.round(left) + ' m to go' + (mins ? ' (about ' + mins + ' min left)' : '')) + (extra || ''); }
+  if (pl) pl.innerHTML = simPlaying ? '&#9208; Pause' : (simPos >= simTotal ? '&#9654; Replay' : simPos > 0 ? '&#9654; Resume' : '&#9654; Start');
+}
+function simDraw(noPan) {
+  const ll = simAt(simPos);
+  if (!simMarker) simMarker = L.marker(ll, { icon: L.divIcon({ className: '', html: '<div style="width:30px;height:30px;line-height:26px;text-align:center;font-size:18px;background:#fff;border:3px solid #1a73e8;border-radius:50%;box-shadow:0 1px 4px rgba(0,0,0,.4)">&#128694;</div>', iconSize: [30, 30], iconAnchor: [15, 15] }), zIndexOffset: 2000, interactive: false }).addTo(map);
+  else simMarker.setLatLng(ll);
+  if (!noPan && !map.getBounds().pad(-0.1).contains(ll)) map.panTo(ll, { animate: true, duration: 0.3 });
+  Map3D.moveWalker(simPos);
+  simInfo();
+}
+function simPlay() {
+  if (simPlaying || !simTotal) return;
+  gpsStop();
+  if (simPos >= simTotal) { simPos = 0; Map3D.moveWalker(0, true); }
+  Map3D.setCamMode(simCam);
+  simPlaying = true; simLast = performance.now(); simDraw();
+  const step = now => {
+    if (!simPlaying) return;
+    simPos = Math.min(simTotal, simPos + (now - simLast) / 1000 * 1.4 * simSpeed); simLast = now;
+    if (simPos >= simTotal) simPlaying = false;
+    simDraw();
+    if (simPlaying) simRaf = requestAnimationFrame(step);
+  };
+  simRaf = requestAnimationFrame(step);
+}
+function simPause(quiet) { simPlaying = false; if (simRaf) cancelAnimationFrame(simRaf); simRaf = null; if (!quiet && simTotal) simInfo(); }
+
+// ---- Live GPS: the walker stands where the device really is, and the route progress follows you ----
+function gpsSay(t) { const e = $s('gpstext'); if (e) e.textContent = t; }
+function gpsButton() { const b = $s('gpsbtn'); if (b) b.innerHTML = gpsId !== null ? '&#9209; Stop using my location' : '&#128205; Use my location (GPS)'; }
+function gpsStop(quiet) {
+  if (gpsId !== null) { navigator.geolocation.clearWatch(gpsId); gpsId = null; }
+  if (gpsMarker) { map.removeLayer(gpsMarker); map.removeLayer(gpsAcc); gpsMarker = gpsAcc = null; }
+  gpsLast = null; if (!quiet) { gpsSay(''); gpsButton(); if (simTotal) { simDraw(true); } }
+}
+function gpsStart() {
+  if (!navigator.geolocation) { gpsSay('This device or browser has no location (GPS) support.'); return; }
+  simPause(); gpsSay('Waiting for your location... (allow location access if asked)');
+  gpsId = navigator.geolocation.watchPosition(onGps, onGpsErr, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+  gpsButton();
+}
+function onGpsErr(e) {
+  const secure = window.isSecureContext === false ? ' GPS only works on https:// or localhost: open the site that way on your phone.' : '';
+  gpsSay(({ 1: 'Location permission was denied. Allow it in the browser settings and try again.', 2: 'Your location is not available right now.', 3: 'Getting your location took too long. Try outside or near a window.' }[e.code] || 'Could not get your location.') + secure);
+  if (e.code === 1) gpsStop(true), gpsButton();
+}
+function projectOnRoute(lat, lon) {                          // closest point of the route to the device: meters along it and meters away from it
+  const k = 111320 * Math.cos(lat * Math.PI / 180); let best = { off: 1e18, along: 0 };
+  for (let i = 1; i < simPts.length; i++) {
+    const a = simPts[i - 1], b = simPts[i], ax = (a[1] - lon) * k, ay = (a[0] - lat) * 110540, bx = (b[1] - lon) * k, by = (b[0] - lat) * 110540;
+    const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy, t = L2 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / L2)) : 0, off = Math.hypot(ax + t * dx, ay + t * dy);
+    if (off < best.off) best = { off, along: simCum[i - 1] + t * (simCum[i] - simCum[i - 1]) };
+  }
+  return best;
+}
+function onGps(pos) {
+  const lat = pos.coords.latitude, lon = pos.coords.longitude, acc = pos.coords.accuracy || 0, ll = [lat, lon];
+  let head = (pos.coords.heading != null && !isNaN(pos.coords.heading)) ? pos.coords.heading : null;
+  const moved = gpsLast ? metersBetween([gpsLast[1], gpsLast[0]], [lon, lat]) : 0;
+  if (head === null && gpsLast && moved > 1.5) head = bearing([gpsLast[1], gpsLast[0]], [lon, lat]);
+  const first = !gpsLast; if (first || moved > 1.5) gpsLast = ll;
+  if (!gpsMarker) {
+    gpsAcc = L.circle(ll, { radius: acc, color: '#1a73e8', weight: 1, fillOpacity: 0.1, interactive: false }).addTo(map);
+    gpsMarker = L.circleMarker(ll, { radius: 8, color: '#fff', weight: 3, fillColor: '#1a73e8', fillOpacity: 1, interactive: false }).addTo(map);
+  } else { gpsMarker.setLatLng(ll); gpsAcc.setLatLng(ll); gpsAcc.setRadius(acc); }
+  if (simMarker) simMarker.setLatLng(ll);
+  if (!map.getBounds().pad(-0.1).contains(ll)) map.panTo(ll, { animate: true, duration: 0.3 });
+  const far = metersBetween([simPts[0][1], simPts[0][0]], [lon, lat]) > 3000;      // testing from far away: do not fly the 3D camera off the campus
+  Map3D.placeWalker(lon, lat, head, first);
+  Map3D.setCamMode(far ? 'free' : simCam);
+  const pr = projectOnRoute(lat, lon); simPos = pr.along;
+  let extra = '';
+  if (far) extra = ' (you are ' + Math.round(pr.off) + ' m from the route: far from the campus)';
+  else if (pr.off > 25) extra = ' (you are ' + Math.round(pr.off) + ' m off the route)';
+  simInfo(extra);
+  gpsSay('Following your location (accuracy about ' + Math.round(acc) + ' m).' + (pr.off > 25 && !far ? ' Walk back to the red line.' : ''));
+}
+
+function routeNotices(coords) {                // construction paths (slow / closed) that the found route actually walks along
+  const R = coords.map(c => [c[1], c[0]]), out = [];
+  const near = (p, a, b) => { const k = 111320 * Math.cos(p[0] * Math.PI / 180), ax = (a[1] - p[1]) * k, ay = (a[0] - p[0]) * 110540, bx = (b[1] - p[1]) * k, by = (b[0] - p[0]) * 110540,
+    dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy, t = L2 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / L2)) : 0; return Math.hypot(ax + t * dx, ay + t * dy); };
+  closureCache.filter(c => c.kind === 'path').forEach(c => {
+    const pts = c.coordinates.map(x => [x[1], x[0]]); if (!pts.length) return;
+    const on = pts.filter(p => { for (let i = 1; i < R.length; i++) if (near(p, R[i - 1], R[i]) < 3) return true; return false; }).length;
+    if (on / pts.length >= 0.8) out.push(c);
+  });
+  return out;
+}
+
+async function findRoute() {
+  if (!fromSel.value || !toSel.value) { result.innerHTML = '<span class="error">Please choose both places.</span>'; return; }
+  const acc = document.getElementById('acc').checked ? 1 : 0;
+  const avoid = document.getElementById('avoid').checked ? 1 : 0;
+  let url = `/api/route?from=${fromSel.value}&to=${toSel.value}&accessible=${acc}&avoid=${avoid}&source=${sourceSel.value}`;
+  url += whenQuery().replace('?', '&');
+  const res = await fetch(url);
+  const data = await res.json();
+  Map3D.clear(); clearSim();
+  if (routeLayer) map.removeLayer(routeLayer);
+  if (normalLayer) { map.removeLayer(normalLayer); normalLayer = null; }
+  markers.forEach(m => map.removeLayer(m)); markers = [];
+  if (data.error) { result.innerHTML = `<span class="error">${data.error}</span>`; return; }
+
+  const latlngs = data.coordinates.map(c => [c[1], c[0]]);
+  if (data.normal_coordinates) {
+    normalLayer = L.polyline(data.normal_coordinates.map(c => [c[1], c[0]]),
+      { color: '#ffffff', weight: 4, opacity: 0.9, dashArray: '8 8' }).addTo(map).bindTooltip('Usual shortest route (busier)');
+  }
+  routeLayer = L.polyline(latlngs, { color: '#e03131', weight: 6, opacity: 0.9 }).addTo(map);
+  markers.push(L.circleMarker(latlngs[0], { radius: 8, color: '#fff', fillColor: '#2a9d3f', fillOpacity: 1 }).addTo(map).bindTooltip('Start'));
+  markers.push(L.circleMarker(latlngs[latlngs.length - 1], { radius: 8, color: '#fff', fillColor: '#e03131', fillOpacity: 1 }).addTo(map).bindTooltip('Destination'));
+  map.fitBounds(routeLayer.getBounds(), { padding: [40, 40] });
+  Map3D.setRoute(data);
+  setupSim(data.coordinates, data.minutes);
+  result.innerHTML = `<div class="big">${data.distance_m} m</div>about ${data.minutes} min walk<br>
+    <small>${data.from} &rarr; ${data.to}</small>`;
+  const dirs = describeRoute(data.coordinates);
+  if (dirs.length) result.innerHTML += `<details style="margin-top:8px"><summary>Written directions</summary><ol class="stops">${dirs.map(d => `<li>${d}</li>`).join('')}<li>Arrive at ${data.to}</li></ol></details>`;
+  if (data.building_notices) data.building_notices.forEach(n => result.innerHTML += `<div class="notice" style="margin-top:8px">&#128679; <b>${esc(n.building)}</b> is partly under construction: ${esc(n.reason)}</div>`);
+  routeNotices(data.coordinates).forEach(c => result.innerHTML += `<div class="notice" style="margin-top:8px">&#128679; <b>Warning:</b> your route passes a ${c.status === 'closed' ? 'closed' : 'narrow / slow'} path (${esc(closureText(c))}). Walk carefully.</div>`);
+  if (data.closure_detour) result.innerHTML += `<div class="notice" style="margin-top:8px">&#128679; Detour because of construction: <b>+${data.closure_detour.extra_m} m</b><br><small>${data.closure_detour.reasons.map(esc).join('; ')}</small></div>`;
+  if (data.avoid_crowd) {
+    result.innerHTML += data.changed
+      ? `<div style="margin-top:8px;color:#1a6b2a">&#10003; Rerouted to avoid crowds (usual route: ${data.normal_distance_m} m, dashed white line)</div>`
+      : `<div style="margin-top:8px;color:#555">No crowded paths on the shortest route, so it stays the same.</div>`;
+    const label = { smart: 'sensors + AI prediction', sensors: 'sensors only', ai: 'AI prediction only' }[data.crowd_source] || data.crowd_source;
+    result.innerHTML += `<div style="margin-top:4px;color:#555;font-size:12px">Crowd data used: ${label}</div>`;
+    if (data.forecast_buildings) result.innerHTML += `<div style="font-size:12px;color:#555">AI looked 15 minutes ahead for ${data.forecast_buildings} buildings using the live sensor trend.</div>`;
+  }
+  showPrediction();
+}
+
+function clearTour() { tourLayers.forEach(l => map.removeLayer(l)); tourLayers = []; }
+
+async function showTour() {
+  const key = document.getElementById('tour').value;
+  if (!key) { result.innerHTML = '<span class="error">Please choose a tour.</span>'; return; }
+  const acc = document.getElementById('acc').checked ? 1 : 0;
+  const avoid = document.getElementById('avoid').checked ? 1 : 0;
+  let url = `/api/tour?name=${key}&accessible=${acc}&avoid=${avoid}&source=${sourceSel.value}`;
+  url += whenQuery().replace('?', '&');
+  const data = await (await fetch(url)).json();
+  Map3D.clear(); clearSim();
+  if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+  if (normalLayer) { map.removeLayer(normalLayer); normalLayer = null; }
+  markers.forEach(m => map.removeLayer(m)); markers = [];
+  clearTour();
+  if (data.error) { result.innerHTML = `<span class="error">${data.error}</span>`; return; }
+  const all = [];
+  data.legs.forEach((leg, i) => {
+    const pts = leg.coordinates.map(c => [c[1], c[0]]);
+    all.push(...pts);
+    tourLayers.push(L.polyline(pts, { color: '#6741d9', weight: 6, opacity: 0.9 }).addTo(map));
+    if (i === 0) tourLayers.push(numMarker(pts[0], 1));
+    tourLayers.push(numMarker(pts[pts.length - 1], i + 2));
+  });
+  map.fitBounds(L.latLngBounds(all), { padding: [40, 40] });
+  Map3D.setTour(data);
+  const stops = [data.legs[0].from, ...data.legs.map(l => l.to)];
+  result.innerHTML = `<div class="big">${data.distance_m} m</div>about ${data.minutes} min walk<br>
+    <b>${data.title} tour</b><ol class="stops">${stops.map(n => `<li>${n}</li>`).join('')}</ol>`;
+}
+
+function numMarker(latlng, n) {
+  return L.marker(latlng, { icon: L.divIcon({ className: '', html: `<div class="num">${n}</div>`, iconSize: [22, 22] }) }).addTo(map);
+}
+
+document.getElementById('go').addEventListener('click', () => { clearTour(); findRoute(); });
+document.getElementById('tourgo').addEventListener('click', showTour);
+document.getElementById('search').addEventListener('input', e => fillSelects(e.target.value));
+whenSel.addEventListener('change', () => { loadCrowd(); if (routeLayer) findRoute(); else if (tourLayers.length) showTour(); });
+let lastOnline = null;
+async function loadSensorStatus() {
+  try {
+    const s = await (await fetch('/api/sensors')).json();
+    if (lastOnline !== null && (lastOnline > 0) !== (s.online > 0) && buildingLayer) loadCrowd();
+    lastOnline = s.online;
+    document.getElementById('sensorstatus').innerHTML = s.online > 0
+      ? `&#128246; Sensors: <b>${s.online}/${s.total}</b> reporting live`
+      : `&#128246; Sensors: not connected (no live crowd data). Run <code>python sensor_node.py</code>`;
+  } catch (e) {}
+}
+sourceSel.addEventListener('change', () => { if (routeLayer) findRoute(); else if (tourLayers.length) showTour(); });
+loadSensorStatus();
+setInterval(loadSensorStatus, 5000);
+// ---- 2D / 3D switch ----
+function setView(v3) {
+  if (v3 && !Map3D.available) { alert('The 3D view needs the three.js scripts (internet connection). Please check your connection and reload.'); return; }
+  document.getElementById('map').style.display = v3 ? 'none' : 'block';
+  document.getElementById('map3d').style.display = v3 ? 'block' : 'none';
+  document.getElementById('hint3').style.display = v3 ? 'block' : 'none';
+  document.getElementById('v2d').classList.toggle('on', !v3);
+  document.getElementById('v3d').classList.toggle('on', v3);
+  if (v3) Map3D.show(); else { Map3D.hide(); map.invalidateSize(); }
+}
+document.getElementById('v2d').addEventListener('click', () => setView(false));
+document.getElementById('v3d').addEventListener('click', () => setView(true));
+if (new URLSearchParams(location.search).get('view') === '3d') setView(true);   // e.g. /?view=3d
+// ---- Construction: closed / slow paths set by the admin. Drawn on the map and routed around by the server. ----
+let closureCache = [];
+const closureLayer = L.layerGroup().addTo(map);
+layerCtl.addOverlay(closureLayer, 'Construction');
+let lastClosureKey = null;
+async function loadClosures() {
+  let list = [];
+  try { list = await (await fetch('/api/closures')).json(); } catch (e) { return; }
+  closureLayer.clearLayers(); closureCache = list;
+  Map3D.setClosures(list);     // draw the same notices in the 3D view
+  list.forEach(c => {
+    const pts = c.coordinates.map(x => [x[1], x[0]]), st = CLOSURE_STYLE[c.status] || CLOSURE_STYLE.closed;
+    const tip = '&#128679; ' + (c.kind === 'building' ? '<b>' + esc(c.name) + '</b><br>' : '') + esc(closureText(c));
+    if (c.kind === 'building') L.polygon(pts, Object.assign({}, st, { weight: 4, fillColor: st.color, fillOpacity: 0.35 })).addTo(closureLayer).bindTooltip(tip, { sticky: true });
+    else L.polyline(pts, st).addTo(closureLayer).bindTooltip(tip, { sticky: true });
+  });
+  document.getElementById('closures').innerHTML = list.length
+    ? '<div class="notice"><b>&#128679; Construction notices</b><ul class="stops">' + list.map(c => '<li>' + (c.kind === 'building' ? '<b>' + esc(c.name) + '</b>: ' : '') + esc(closureText(c)) + '</li>').join('') + '</ul></div>' : '';
+  const key = JSON.stringify(list.map(c => [c.edge_id, c.status]));
+  if (lastClosureKey !== null && key !== lastClosureKey) {      // something changed: refresh the route on screen
+    if (routeLayer) findRoute(); else if (tourLayers.length) showTour();
+  }
+  lastClosureKey = key;
+}
+loadClosures();
+setInterval(loadClosures, 15000);
+
+init();
+// Real-time: keep the "Right now" label showing the current day and time
+setInterval(() => refreshNowLabel(whenSel), 15000);
+</script>
+</body>
+</html>

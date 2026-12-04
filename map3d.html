@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CampusNav DNSC 3D Map</title>
+<style>
+:root{--bg:#f4f6f9;--panel:#ffffffee;--ink:#1b2430;--mute:#5b6778;--line:#cfd6e0;--acc:#1f6feb;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0f141b;--panel:#161d27ee;--ink:#e6edf5;--mute:#9aa7b8;--line:#2a3544;--acc:#58a6ff}}
+html,body{height:100%;margin:0;font:14px/1.4 system-ui,"Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--ink);overflow:hidden}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block}
+#ui{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);left:10px;width:min(300px,calc(100vw - 20px));max-height:calc(100% - 30px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;backdrop-filter:blur(6px)}
+h1{font-size:16px;margin:0 0 8px}
+label{display:block;font-size:12px;color:var(--mute);margin:8px 0 3px}
+select,button{width:100%;padding:7px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit}
+button{background:var(--acc);color:#fff;border:0;cursor:pointer;margin-top:8px}
+button.alt{background:transparent;color:var(--ink);border:1px solid var(--line)}
+.row{display:flex;gap:6px;align-items:center}.row>*{flex:1}
+input[type=range]{width:100%}
+#info{margin-top:8px;font-size:13px}
+#tip{position:fixed;pointer-events:none;background:var(--panel);border:1px solid var(--line);padding:3px 8px;border-radius:6px;font-size:12px;display:none}
+.leg{display:flex;gap:10px;font-size:11px;color:var(--mute);margin-top:6px}.leg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:3px}
+.hint{font-size:11px;color:var(--mute);margin-top:8px}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="ui">
+ <h1>CampusNav DNSC 3D</h1>
+ <label for="from">From</label><select id="from"></select>
+ <label for="to">To</label><select id="to"></select>
+ <div class="row"><button id="go">Find route</button><button id="clr" class="alt">Clear</button></div>
+ <div id="info">Click a building to set From, then To.</div>
+ <label class="ck"><input type="checkbox" id="avoid"> Avoid crowded paths</label>
+ <label for="src">Crowd data used for routing</label>
+ <select id="src"><option value="smart">Sensors + AI prediction</option><option value="sensors">Sensors only</option><option value="ai">AI prediction only</option></select>
+ <label for="mode">Building colors</label>
+ <select id="mode"><option value="off">Off</option><option value="live">Live (sensors, updates every 3 s)</option><option value="time">Pick a day and hour (simulated)</option></select>
+ <div id="hw" style="display:none"><label for="hour">Hour: <b id="hl">12:00</b> &nbsp; Day</label>
+  <input type="range" id="hour" min="6" max="19" value="12"><select id="day"><option value="0">Mon</option><option value="1">Tue</option><option value="2">Wed</option><option value="3">Thu</option><option value="4">Fri</option><option value="5">Sat</option><option value="6">Sun</option></select></div>
+ <div class="leg"><span><i style="background:#2da44e"></i>low</span><span><i style="background:#d4a72c"></i>medium</span><span><i style="background:#cf222e"></i>high</span><span id="sn"></span></div>
+ <div class="row" style="margin-top:8px"><button id="top" class="alt">Top view</button><button id="spin" class="alt">Auto-rotate</button></div>
+ <div class="hint">Drag to rotate, right-drag to pan, scroll to zoom. Heights are estimates. Route and crowd data come from your Flask server.</div>
+</div>
+<div id="tip"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+function conv(gj){const D={b:[],p:{},e:[],en:{}};let sx=0,sy=0,n=0;
+ gj.features.forEach(f=>{const q=f.properties,g=f.geometry;
+  if(q.kind==="building"){const r=g.coordinates[0];D.b.push({i:q.id,n:(q.name||"").trim(),r});r.forEach(c=>{sx+=c[0];sy+=c[1];n++;});}
+  else if(q.kind==="node"||q.kind==="entrance"){D.p[q.id]=g.coordinates;if(q.kind==="entrance")D.en[q.id]=q.building;}
+  else if(q.kind==="edge")D.e.push({a:q.from,b:q.to,l:q.length_m,c:g.coordinates});});
+ D.c=[sx/n,sy/n];return D;}
+fetch("/api/geojson").then(r=>r.json()).then(g=>start(conv(g))).catch(e=>{document.getElementById("info").textContent="Cannot load /api/geojson. Is app.py running? "+e;});
+function start(D){
+const dark=matchMedia("(prefers-color-scheme: dark)").matches;
+const lon0=D.c[0],lat0=D.c[1],KX=111320*Math.cos(lat0*Math.PI/180),KY=110540;
+const X=p=>[(p[0]-lon0)*KX,-(p[1]-lat0)*KY];
+const cv=document.getElementById("c");
+const R=new THREE.WebGLRenderer({canvas:cv,antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,2));
+const S=new THREE.Scene();S.background=new THREE.Color(dark?0x0f141b:0xdfe9f3);S.fog=new THREE.Fog(S.background,500,1400);
+const cam=new THREE.PerspectiveCamera(50,1,1,3000);cam.position.set(-160,200,260);
+const ctl=new THREE.OrbitControls(cam,cv);ctl.maxPolarAngle=Math.PI/2.05;ctl.enableDamping=true;
+S.add(new THREE.HemisphereLight(0xffffff,dark?0x223344:0x8899aa,0.8));
+const sun=new THREE.DirectionalLight(0xffffff,0.8);sun.position.set(150,300,100);S.add(sun);
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(3000,3000),new THREE.MeshLambertMaterial({color:dark?0x1a2a1f:0xbcd3a8}));
+ground.rotation.x=-Math.PI/2;ground.position.y=-0.05;S.add(ground);
+// heights (estimates)
+function hOf(n){n=n.toUpperCase();
+ if(/COURT|OVAL|TRACK|GRANDSTAND|PARKING|FIELD/.test(n))return n.includes("GRANDSTAND")?4:0.4;
+ if(/GUARD/.test(n))return 3;if(/COTTAGE/.test(n))return 3.5;
+ if(/ACADEMIC|LABORATORY COMPLEX/.test(n))return 15;if(/ADMIN|IC BUILDING|LIRC|LEARNING|DORMITORY|APARTMENT/.test(n))return 11;
+ if(/GYM/.test(n))return 12;if(/CAFETERIA|CHAPEL|STUDENT CENTER|CLINIC/.test(n))return 7;return 8;}
+const B={},meshes=[];
+D.b.forEach(b=>{const pts=b.r.map(X);const sh=new THREE.Shape(pts.map(p=>new THREE.Vector2(p[0],-p[1])));
+ const h=hOf(b.n);const g=new THREE.ExtrudeGeometry(sh,{depth:h,bevelEnabled:false});g.rotateX(-Math.PI/2);
+ const m=new THREE.Mesh(g,new THREE.MeshLambertMaterial({color:0xb9c2cf}));m.userData={id:b.i,name:b.n};
+ const ed=new THREE.LineSegments(new THREE.EdgesGeometry(g),new THREE.LineBasicMaterial({color:dark?0x050a10:0x6d7886}));m.add(ed);
+ S.add(m);meshes.push(m);B[b.i]={m,name:b.n,h,base:0xb9c2cf};});
+// walkways
+const P={};for(const k in D.p){P[k]=X(D.p[k]);}
+const G={};const add=(a,b,w,pts)=>{(G[a]=G[a]||[]).push({to:b,w,pts});};
+const wmat=new THREE.LineBasicMaterial({color:dark?0x6ea8ff:0x2457c5});
+D.e.forEach(e=>{const pts=e.c.map(c=>{const q=X(c);return new THREE.Vector3(q[0],0.25,q[1]);});
+ S.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),wmat));
+ add(e.a,e.b,e.l,pts);add(e.b,e.a,e.l,pts.slice().reverse());});
+// entrances
+const em=new THREE.MeshBasicMaterial({color:0xf0883e});
+for(const k in D.en){const q=P[k];if(!q)continue;const s=new THREE.Mesh(new THREE.SphereGeometry(0.9,8,8),em);s.position.set(q[0],0.9,q[1]);S.add(s);}
+// UI lists
+const fs=document.getElementById("from"),ts=document.getElementById("to");
+const ids=Object.keys(B).filter(i=>Object.values(D.en).includes(i)).sort((a,b)=>B[a].name.localeCompare(B[b].name));
+[fs,ts].forEach(s=>{s.innerHTML='<option value="">Choose a place</option>'+ids.map(i=>`<option value="${i}">${B[i].name}</option>`).join("");});
+// routing: asks the Flask API (/api/route), so it uses your real routing + sensors + AI
+let rl=null,marker=null,rp=[],rt=0;
+const info=document.getElementById("info"),av=document.getElementById("avoid"),src=document.getElementById("src");
+function clearRoute(){if(rl){S.remove(rl);rl=null;}if(marker){S.remove(marker);marker=null;}rp=[];Object.values(B).forEach(o=>o.m.material.emissive.setHex(0));}
+async function go(){clearRoute();const a=fs.value,b=ts.value;if(!a||!b){info.textContent="Choose both places.";return;}
+ let url=`/api/route?from=${a}&to=${b}&avoid=${av.checked?1:0}&source=${src.value}`;
+ if(mode.value==="time")url+=`&day=${dy.value}&hour=${hr.value}`;
+ let r;try{r=await (await fetch(url)).json();}catch(e){info.textContent="Server not reachable.";return;}
+ if(r.error){info.textContent=r.error;return;}
+ const pts=r.coordinates.map(c=>{const q=X(c);return new THREE.Vector3(q[0],1.2,q[1]);});
+ rl=new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts,false,"catmullrom",0),Math.max(20,pts.length*3),0.8,6),new THREE.MeshBasicMaterial({color:0xff3b81}));S.add(rl);
+ marker=new THREE.Mesh(new THREE.SphereGeometry(2.2,16,16),new THREE.MeshBasicMaterial({color:0xffd33d}));S.add(marker);rp=pts;rt=0;
+ B[a].m.material.emissive.setHex(0x1a7f37);B[b].m.material.emissive.setHex(0x8250df);
+ let h=`<b>${r.from}</b> to <b>${r.to}</b><br>${r.distance_m} m, about ${r.minutes} min walk`;
+ if(r.avoid_crowd)h+=r.changed?`<br>Rerouted to avoid crowds (usual route: ${r.normal_distance_m} m)`:"<br>No crowd detour needed.";
+ info.innerHTML=h;}
+document.getElementById("go").onclick=go;
+document.getElementById("clr").onclick=()=>{clearRoute();fs.value=ts.value="";info.textContent="Click a building to set From, then To.";};
+// crowd colors from /api/crowd (live sensors) or a chosen day/hour
+const mode=document.getElementById("mode"),hr=document.getElementById("hour"),dy=document.getElementById("day");
+let crowd={},timer=null;
+function paint(){Object.keys(B).forEach(i=>{const o=B[i],c=crowd[i];let col=o.base;
+ if(mode.value!=="off"&&c){col=c.ratio<.4?0x2da44e:c.ratio<.75?0xd4a72c:0xcf222e;}o.m.material.color.setHex(col);});}
+async function loadCrowd(){if(mode.value==="off"){crowd={};paint();return;}
+ const q=mode.value==="live"?"now=1":`day=${dy.value}&hour=${hr.value}`;
+ try{const l=await (await fetch("/api/crowd?"+q)).json();crowd={};let live=0;
+  l.forEach(c=>{crowd[c.id]=c;if(c.source==="sensor")live++;});
+  document.getElementById("sn").textContent=mode.value==="live"?`${live}/${l.length} sensors live`:"";}catch(e){}
+ paint();}
+function setMode(){document.getElementById("hw").style.display=mode.value==="time"?"block":"none";
+ document.getElementById("hl").textContent=hr.value+":00";clearInterval(timer);loadCrowd();
+ if(mode.value==="live")timer=setInterval(loadCrowd,3000);}
+[mode,hr,dy].forEach(e=>e.oninput=setMode);
+// interaction
+const ray=new THREE.Raycaster(),mv=new THREE.Vector2(),tip=document.getElementById("tip");let down=null;
+function pick(ev){const r=cv.getBoundingClientRect();mv.set((ev.clientX-r.left)/r.width*2-1,-((ev.clientY-r.top)/r.height)*2+1);ray.setFromCamera(mv,cam);const h=ray.intersectObjects(meshes,false);return h.length?h[0].object.userData:null;}
+cv.addEventListener("pointermove",ev=>{const u=pick(ev);if(u){tip.style.display="block";tip.style.left=ev.clientX+12+"px";tip.style.top=ev.clientY+12+"px";
+ let t=u.name,c=crowd[u.id];if(c)t+=` | ${c.count} people (${Math.round(c.ratio*100)}%, ${c.source})`;tip.textContent=t;}else tip.style.display="none";});
+cv.addEventListener("pointerdown",e=>down=[e.clientX,e.clientY]);
+cv.addEventListener("pointerup",e=>{if(!down||Math.hypot(e.clientX-down[0],e.clientY-down[1])>5)return;const u=pick(e);if(!u||!ids.includes(u.id))return;
+ if(!fs.value||(fs.value&&ts.value))fs.value=u.id,ts.value="";else ts.value=u.id;if(fs.value&&ts.value)go();else info.textContent="From: "+B[fs.value].name+". Now click the destination.";});
+document.getElementById("top").onclick=()=>{cam.position.set(0,420,1);ctl.target.set(0,0,0);};
+document.getElementById("spin").onclick=()=>{ctl.autoRotate=!ctl.autoRotate;};ctl.autoRotateSpeed=1.2;
+function fit(){R.setSize(innerWidth,innerHeight,false);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();}
+addEventListener("resize",fit);fit();
+(function loop(){requestAnimationFrame(loop);if(marker&&rp.length>1){rt=(rt+0.0025)%1;const f=rt*(rp.length-1),i=Math.floor(f);marker.position.lerpVectors(rp[i],rp[Math.min(i+1,rp.length-1)],f-i);}
+ ctl.update();R.render(S,cam);})();
+}</script></body></html>
